@@ -304,7 +304,13 @@ def main() -> int:
                         "[data-message-author-role], "
                         "article[data-testid], "
                         "main article"
-                    ).count() > 0:
+                    ).count() > 0 or page.evaluate(
+                        # Fallback: substantial visible text in <main> means
+                        # history rendered even if message markers changed
+                        # again (Codex UI, 2026-12). A new-chat screen's
+                        # main area is nearly empty.
+                        "() => (document.querySelector('main')?.innerText || '').length > 500"
+                    ):
                         settled = True
                         break
                 except Exception:
