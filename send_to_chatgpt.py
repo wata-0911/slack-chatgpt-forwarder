@@ -295,7 +295,16 @@ def main() -> int:
                 if chat_id not in page.url:
                     break
                 try:
-                    if page.locator("[data-testid^='conversation-turn']").count() > 0:
+                    # History indicators: ChatGPT's DOM testids change over
+                    # time (conversation-turn disappeared by 2026-12), so
+                    # accept any of several message markers. A new-chat
+                    # screen has none of these.
+                    if page.locator(
+                        "[data-testid^='conversation-turn'], "
+                        "[data-message-author-role], "
+                        "article[data-testid], "
+                        "main article"
+                    ).count() > 0:
                         settled = True
                         break
                 except Exception:
