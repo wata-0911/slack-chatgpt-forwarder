@@ -218,7 +218,7 @@ def test_send_unknown_hold_not_resent():
         state = {}
         ok = w.process_send(state, state_file, "100.1", "KEY-1",
                             "https://chatgpt.com/c/x", lambda: False)
-        assert ok is False
+        assert ok == "unknown"
         assert w.is_send_unknown_hold(state, "100.1")
         # Same launch key reposted under a different message also holds.
         assert w.is_send_unknown_hold(state, "200.2", "KEY-1")
@@ -232,7 +232,7 @@ def test_send_success_consumes_launch_once():
         l = launch("KEY-2")
         ok = w.process_send(state, state_file, "100.1", "KEY-2",
                             "https://chatgpt.com/c/x", lambda: True, launch=l)
-        assert ok is True
+        assert ok == "sent"
         assert l["consumed"] is True and l["report_ts"] == "100.1"
         assert state["sent_ts"] == ["100.1"]
         assert "send_intent" not in state
@@ -303,6 +303,78 @@ def test_fetch_new_messages_pages_with_cursor():
     assert client.cursors == ["", "c1"]
 
 
+
+# --- pre-input abort (exit code 4) -------------------------------------------
+
+def test_classify_send_result():
+    assert w.classify_send_result(0) == "sent"
+    assert w.classify_send_result(4) == "not_sent"
+    assert w.classify_send_result(1) == "unknown"
+    assert w.classify_send_result(3) == "unknown"
+    assert w.classify_send_result(None) == "unknown"  # timeout
+
+
+def test_pre_input_abort_is_ordinary_retryable_hold():
+    with tempfile.TemporaryDirectory() as d:
+        state_file = Path(d) / ".watch_state.json"
+        state = {}
+        result = w.process_send(state, state_file, "100.1", "KEY-4",
+                                "https://chatgpt.com/c/x", lambda: "not_sent")
+        assert result == "not_sent"
+        assert state["held_ts"] == ["100.1"]
+        assert "send_intent" not in state
+        assert not w.is_send_unknown_hold(state, "100.1", "KEY-4")
+        assert "100.1" not in state.get("sent_ts", [])
+        # --retry-held may reprocess it.
+        assert w.retryable_held_ts(state) == ["100.1"]
+
+
+# --- quoted / bulleted / escaped posts ----------------------------------------
+
+def test_escaped_quoted_launch_record_parses():
+    # Slack API text escapes ">" as "&gt;".
+    rec = w.parse_launch_record(
+        "&gt; 起動キー: KEY-1\n&gt; 宛先: dev-chat-b\n&gt; レーン: B", OPTS)
+    assert rec["key"] == "KEY-1" and rec["dest_raw"] == "dev-chat-b"
+    assert rec["lane"] == "B"
+    # Repeated quote markers work too.
+    rec = w.parse_launch_record(
+        "&gt; &gt; 起動キー: KEY-1\n&gt;&gt; 宛先: dev-chat-b", OPTS)
+    assert rec["key"] == "KEY-1" and rec["dest_raw"] == "dev-chat-b"
+
+
+def test_bulleted_launch_record_parses():
+    for bullet in ("- ", "• ", "* "):
+        rec = w.parse_launch_record(
+            f"{bullet}起動キー: KEY-1\n{bullet}宛先: dev-chat-b\n"
+            f"{bullet}レーン: B", OPTS)
+        assert rec["key"] == "KEY-1" and rec["dest_raw"] == "dev-chat-b"
+        assert rec["lane"] == "B"
+
+
+def test_escaped_quoted_report_is_not_launch_record():
+    rep = (
+        "&gt; 起動キー: ACME-YI-BINT121-ABC-20261226\n"
+        "&gt; 最終結果: PASS\n"
+        "&gt; PR名: fix 宛先 bug\n"
+        "&gt; ZIP名: WORK-ACME-YI-BINT121-ABC-20261226.zip\n"
+        "&gt; 個別URL: https://drive.google.com/file/d/x/view\n"
+        f"&gt; SHA256: {SHA}"
+    )
+    assert w.parse_launch_record(rep, OPTS) is None
+
+
+def test_quoted_five_items_extract():
+    quoted = "\n".join(
+        "&gt; " + line
+        for line in report("WORK-ACME-B-TASK.zip").strip().split("\n"))
+    five = w.extract_five_items(quoted, OPTS)
+    assert five is not None
+    assert "WORK-ACME-B-TASK.zip" in five and SHA in five
+    # Strictness is unchanged: trailing junk on a quoted filename line holds.
+    junk = quoted.replace("WORK-ACME-B-TASK.zip", "WORK-ACME-B-TASK.zip extra")
+    assert w.extract_five_items(junk, OPTS) is None
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]
@@ -316,3 +388,4 @@ if __name__ == "__main__":
             print(f"FAIL {name}: {e!r}")
     print(f"\n{len(tests) - failed}/{len(tests)} passed")
     raise SystemExit(1 if failed else 0)
+

@@ -40,6 +40,7 @@ formats, and the matching rules.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
@@ -198,7 +199,17 @@ def route_for(text: str, routes: list, default_url: str) -> str:
 # the result sentence is not mistaken for the formal field.
 
 _SEP = r"[：:｜　\s]+"
-_LINE = r"(?m)^[ \t　]*"
+# Line-start anchor for formal labels: optional whitespace, then any mix of
+# Slack quote markers ("> ", possibly repeated) and one bullet marker
+# ("- " / "• " / "* "). Slack API text escapes ">" as "&gt;", so callers
+# html.unescape() the text before matching (see _unescape).
+_LINE = r"(?m)^[ \t　]*(?:>[ \t　]*|[-•*][ \t　]+)*"
+
+
+def _unescape(text: str) -> str:
+    """Undo Slack's HTML escaping (&gt; -> >, &amp; -> &, ...) so quoted
+    launch records/reports match the same patterns as plain ones."""
+    return html.unescape(text or "")
 
 
 def _label_alt(labels: list) -> str:
@@ -208,7 +219,7 @@ def _label_alt(labels: list) -> str:
 
 def _filename_occurrence_re(opts: dict) -> re.Pattern:
     label = _label_alt(opts["report_labels"]["filename"])
-    return re.compile(rf"(?m)^[ \t　]*{label}(?=[：:｜　 \t\r]|$)(.*)$")
+    return re.compile(rf"{_LINE}{label}(?=[：:｜　 \t\r]|$)(.*)$")
 
 
 # After the separator, the whole rest of the line must be exactly one
@@ -224,7 +235,7 @@ def _formal_zip_name(text: str, opts: dict) -> str:
     field contains multiple ZIP names or trailing extra text, or the name
     has extra extensions (.zip.bak, .zip.zip).
     """
-    rests = _filename_occurrence_re(opts).findall(text or "")
+    rests = _filename_occurrence_re(opts).findall(_unescape(text))
     if len(rests) != 1:
         return ""
     m = _FILENAME_VALUE_RE.match(rests[0])
@@ -234,6 +245,7 @@ def _formal_zip_name(text: str, opts: dict) -> str:
 def extract_five_items(text: str, opts: dict | None = None) -> str | None:
     """Extract the five forwarded fields. None (= hold) if any is missing."""
     opts = opts or matching_options(None)
+    text = _unescape(text)
     labels = opts["report_labels"]
     patterns = [
         ("result", rf"{_LINE}{_label_alt(labels['result'])}{_SEP}([^\n]+)"),
@@ -340,14 +352,16 @@ def detect_lane(text: str, opts: dict) -> str:
 def parse_launch_record(text: str, opts: dict | None = None) -> dict | None:
     """Parse a launch-record post. None if this is not one.
 
-    Labels must be line-anchored (leading whitespace and a Slack quote
-    "> " prefix are allowed): a completion report whose PR name merely
-    contains the word for "destination" is not a launch record. A text
-    with a line-anchored result label is a report, never a launch record.
+    Labels must be line-anchored (leading whitespace, Slack quote "> "
+    prefixes, and bullet markers are allowed; "&gt;" escaping is undone
+    first): a completion report whose PR name merely contains the word
+    for "destination" is not a launch record. A text with a
+    line-anchored result label is a report, never a launch record.
     """
     opts = opts or matching_options(None)
+    text = _unescape(text)
     labels = opts["launch_labels"]
-    anchor = r"(?m)^[ \t　]*(?:>[ \t　]*)?"
+    anchor = _LINE
     if re.search(rf"{anchor}{_label_alt(opts['report_labels']['result'])}[：:｜　 \t]", text):
         return None
     key_m = re.search(rf"{anchor}{_label_alt(labels['key'])}[：:｜　\s]*([A-Za-z0-9\-_]+)", text)
@@ -462,6 +476,7 @@ def match_launch(report_text: str, launches: list, opts: dict | None = None):
     different lanes in one report). Everything but a dict means: hold.
     """
     opts = opts or matching_options(None)
+    report_text = _unescape(report_text)
     routes = opts["routes"]
     stem = _zip_stem(report_text, opts)
     stem_lane = _stem_lane(stem, opts)
@@ -555,12 +570,34 @@ def match_launch(report_text: str, launches: list, opts: dict | None = None):
 # Sending and send-result state
 # ---------------------------------------------------------------------------
 
+# Sender exit code 4 = aborted before any text was typed (mis-send guard,
+# composer not found, expired login, page/browser launch failure).
+# Definitely not sent, so it is an ordinary hold, not result-unknown.
+EXIT_NOT_SENT = 4
+
+
+def classify_send_result(returncode: int | None) -> str:
+    """Map a sender exit code to "sent" / "not_sent" / "unknown".
+
+    None means the subprocess timed out: the send may already have
+    happened, so the result is unknown. Only exit code 4 (pre-input
+    abort) counts as definitely not sent; every other nonzero exit is
+    unknown.
+    """
+    if returncode == 0:
+        return "sent"
+    if returncode == EXIT_NOT_SENT:
+        return "not_sent"
+    return "unknown"
+
+
 def send_via_playwright(chat_url: str, text: str, use_system_profile: bool, dry_run: bool,
-                        headless: bool = False, offscreen: bool = False) -> bool:
+                        headless: bool = False, offscreen: bool = False) -> str:
+    """Run the sender; return "sent" / "not_sent" / "unknown"."""
     if dry_run:
         log("dry-run: not sending")
         print(text)
-        return True
+        return "sent"
     with tempfile.NamedTemporaryFile(
         "w", suffix=".txt", delete=False, encoding="utf-8"
     ) as f:
@@ -586,13 +623,18 @@ def send_via_playwright(chat_url: str, text: str, use_system_profile: bool, dry_
             # The send itself may already have happened. Treat the result
             # as unknown and hold; never auto-retry (duplicate risk).
             log("send timed out (may already be sent; holding as result-unknown)")
-            return False
-        if r.returncode != 0:
+            return classify_send_result(None)
+        result = classify_send_result(r.returncode)
+        if result == "not_sent":
+            log(f"sender aborted before typing (exit code {r.returncode}); "
+                "not sent, held for retry")
+            print(r.stdout[-2000:])
+            print(r.stderr[-2000:])
+        elif result != "sent":
             log(f"send failed (exit code {r.returncode})")
             print(r.stdout[-2000:])
             print(r.stderr[-2000:])
-            return False
-        return True
+        return result
     finally:
         os.unlink(tmp)
 
@@ -698,25 +740,38 @@ def retryable_held_ts(state: dict) -> list:
 
 
 def process_send(state: dict, state_file: Path, ts: str, key: str, dest: str, send_fn,
-                 launch: dict | None = None) -> bool:
-    """One send's state transition.
+                 launch: dict | None = None) -> str:
+    """One send's state transition. Returns "sent" / "not_sent" / "unknown".
 
     A send_intent is persisted before sending, so a crash mid-send is
-    recovered as result-unknown on restart. Returns True only when the
-    send succeeded and was recorded; on timeout/abnormal exit the report
-    is held for human confirmation and never auto-retried. If the state
-    cannot be saved, StateSaveError is raised and nothing is sent.
-    On success, sent history and the launch record's consumed flag are
-    persisted in a single save.
+    recovered as result-unknown on restart. "sent" is returned only when
+    the send succeeded and was recorded. A pre-input abort ("not_sent",
+    sender exit code 4) becomes an ordinary hold that --retry-held can
+    reprocess; the send_intent is cleared and no send-unknown record is
+    made. On timeout/abnormal exit the result is "unknown": held for
+    human confirmation, never auto-retried. If the state cannot be
+    saved, StateSaveError is raised and nothing is sent. On success,
+    sent history and the launch record's consumed flag are persisted in
+    a single save.
     """
     state["send_intent"] = {"ts": ts, "key": key, "dest": dest, "at": _now_iso()}
     _save_state(state_file, state)  # cannot persist -> do not send
     try:
-        ok = bool(send_fn())
+        result = send_fn()
     except Exception:  # noqa: BLE001 - abnormal exit = result unknown
-        ok = False
+        result = "unknown"
+    if result is True:
+        result = "sent"
+    elif result not in ("sent", "not_sent"):
+        result = "unknown"
     state.pop("send_intent", None)
-    if ok:
+    if result == "not_sent":
+        held = state.setdefault("held_ts", [])
+        if ts not in held:
+            held.append(ts)
+        _save_state(state_file, state)
+        return "not_sent"
+    if result == "sent":
         sent = state.setdefault("sent_ts", [])
         if ts not in sent:
             sent.append(ts)
@@ -724,14 +779,14 @@ def process_send(state: dict, state_file: Path, ts: str, key: str, dest: str, se
             launch["consumed"] = True
             launch["report_ts"] = ts
         _save_state(state_file, state)
-        return True
+        return "sent"
     record_send_unknown(
         state, ts, key, dest,
         "send result unknown (timeout / abnormal exit / rejection). "
         "Not auto-retried; human confirmation required",
     )
     _save_state(state_file, state)
-    return False
+    return "unknown"
 
 
 def recover_send_intent(state: dict) -> str:
@@ -960,15 +1015,18 @@ def main() -> int:
                 send_via_playwright(dest, message, args.use_system_profile,
                                     True, headless, offscreen)
                 continue
-            sent_ok = process_send(
+            send_result = process_send(
                 state, state_file, ts, key, dest,
                 lambda: send_via_playwright(dest, message, args.use_system_profile,
                                             False, headless, offscreen),
                 launch=launch_used,
             )
-            if sent_ok:
+            if send_result == "sent":
                 log("sent (arrival is only confirmed when the destination "
                     "shows the expected content; send acceptance is not proof)")
+            elif send_result == "not_sent":
+                log(f"ts={ts}: not sent (aborted before typing); held for "
+                    "--retry-held")
             else:
                 log(f"ts={ts}: send result unknown; held, not auto-retried "
                     "(human confirmation required)")
@@ -991,7 +1049,7 @@ def main() -> int:
         for ts in targets:
             try:
                 resp = client.conversations_history(
-                    channel=channel_id, oldest=ts, limit=1, inclusive=True)
+                    channel=channel_id, latest=ts, limit=1, inclusive=True)
             except SlackApiError as e:
                 log(f"ts={ts}: Slack read failed: {e.response.get('error', e)}")
                 continue

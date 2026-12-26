@@ -27,6 +27,16 @@ Usage (see README.md):
     python send_to_chatgpt.py --chat-url "https://chatgpt.com/c/xxxx..." \
         --message "test" --dry-run
 
+Exit codes:
+  - 0: sent (or --dry-run / --login-only completed).
+  - 4: NOT sent — aborted before any text was typed (bad config, browser
+    launch failure, page load failure, expired login, mis-send guard, or
+    composer not found). Safe to retry; the watcher records an ordinary
+    hold that --retry-held can reprocess.
+  - 1: failure after typing started, or any other error; whether the
+    message was sent is unknown, so the watcher holds it for human
+    confirmation and never auto-retries.
+
 Notes:
   - Runs on your own machine, in your own logged-in browser session.
   - If ChatGPT's UI changes, composer/send selectors may need updating;
@@ -48,6 +58,9 @@ DEFAULT_CHAT_URL = os.environ.get("CHATGPT_CHAT_URL", "")
 # while your normal Chrome stays open. Contains a live login session —
 # never commit or share it.
 DEFAULT_PROFILE_DIR = Path(__file__).resolve().parent / "chrome-profile"
+
+# Aborted before any text was typed: definitely not sent, safe to retry.
+EXIT_NOT_SENT = 4
 
 
 def default_system_profile_dir() -> str:
@@ -164,7 +177,7 @@ def main() -> int:
         profile_dir = str(Path(args.system_profile_dir or default_system_profile_dir()).expanduser())
         if not args.system_profile_dir and not default_system_profile_dir():
             print("Could not locate your Chrome profile. Pass --system-profile-dir.")
-            return 2
+            return EXIT_NOT_SENT
         print(f"Using regular Chrome profile: {profile_dir} / {args.profile_directory}")
         print("Quit Chrome completely first, or the profile will be locked.")
     else:
@@ -173,11 +186,11 @@ def main() -> int:
     if not args.login_only:
         if not args.chat_url:
             print("No --chat-url. Open the destination chat in ChatGPT and copy its URL.")
-            return 2
+            return EXIT_NOT_SENT
         message = load_message(args)
         if not message and not args.dry_run:
             print('No message. Pass --message "..." or --message-file message.txt.')
-            return 2
+            return EXIT_NOT_SENT
     else:
         message = ""
 
@@ -187,7 +200,7 @@ def main() -> int:
         print("Playwright is not installed. Run:")
         print("  pip install -r requirements.txt")
         print("  playwright install chromium")
-        return 2
+        return EXIT_NOT_SENT
 
     launch_args = ["--disable-blink-features=AutomationControlled"]
     if args.offscreen and not args.headless:
@@ -196,14 +209,20 @@ def main() -> int:
         launch_args.append(f"--profile-directory={args.profile_directory}")
 
     with sync_playwright() as pw:
-        context = pw.chromium.launch_persistent_context(
-            user_data_dir=profile_dir,
-            headless=args.headless,
-            channel="chrome",  # installed Chrome; remove to use Playwright's Chromium
-            args=launch_args,
-            timeout=args.launch_timeout_ms,
-        )
-        page = context.pages[0] if context.pages else context.new_page()
+        try:
+            context = pw.chromium.launch_persistent_context(
+                user_data_dir=profile_dir,
+                headless=args.headless,
+                channel="chrome",  # installed Chrome; remove to use Playwright's Chromium
+                args=launch_args,
+                timeout=args.launch_timeout_ms,
+            )
+            page = context.pages[0] if context.pages else context.new_page()
+        except Exception as e:
+            # Nothing was typed (e.g. a lingering process holds the
+            # profile lock): not sent, safe to retry.
+            print(f"Browser launch failed; nothing sent: {e}")
+            return EXIT_NOT_SENT
 
         if args.offscreen and not args.headless:
             # macOS clamps --window-position into the visible screen, so
@@ -241,9 +260,15 @@ def main() -> int:
             try:
                 page.goto(args.chat_url, wait_until="domcontentloaded", timeout=60000)
                 break
-            except Exception:
+            except Exception as e:
                 if attempt == 1:
-                    raise
+                    print(f"Page load failed; nothing sent: {e}")
+                    try:
+                        page.screenshot(path=args.debug_screenshot)
+                    except Exception:
+                        pass
+                    context.close()
+                    return EXIT_NOT_SENT
                 print("page load timed out; reopening once")
                 page.wait_for_timeout(3000)
         try:
@@ -257,7 +282,7 @@ def main() -> int:
             print("  python send_to_chatgpt.py --login-only")
             page.screenshot(path=args.debug_screenshot)
             context.close()
-            return 3
+            return EXIT_NOT_SENT
 
         # Mis-send guard: if the destination conversation fails to load,
         # ChatGPT can fall through to the new-chat screen, where sending
@@ -283,7 +308,7 @@ def main() -> int:
                 print("Not sending, to avoid a mis-send.")
                 page.screenshot(path=args.debug_screenshot)
                 context.close()
-                return 1
+                return EXIT_NOT_SENT
             if not settled:
                 # Destinations are existing chats with history. If no
                 # conversation turn ever appears, the chat did not really
@@ -294,7 +319,7 @@ def main() -> int:
                 print(f"  current URL: {page.url}")
                 page.screenshot(path=args.debug_screenshot)
                 context.close()
-                return 1
+                return EXIT_NOT_SENT
 
         prompt = find_prompt(page)
         if prompt is None:
@@ -307,7 +332,7 @@ def main() -> int:
             print(f"Screenshot saved to {args.debug_screenshot}.")
             page.screenshot(path=args.debug_screenshot)
             context.close()
-            return 3
+            return EXIT_NOT_SENT
 
         if args.dry_run:
             print("Composer opened (dry-run; nothing sent).")

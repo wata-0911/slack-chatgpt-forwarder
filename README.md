@@ -114,6 +114,13 @@ Concretely:
   send-result-unknown holds — those need your explicit confirmation — and
   never resends an already-sent or already-consumed report; a report that
   still doesn't match is held again.
+- **Pre-input aborts are not result-unknown.** The sender exits with code
+  4 when it aborts before typing anything (mis-send guard, composer not
+  found, expired login, page/browser launch failure): definitely not
+  sent, so the watcher records an ordinary hold that `--retry-held` can
+  reprocess. Exit 0 = sent; any other failure (including timeouts and
+  failures after typing started) is result-unknown and held for human
+  confirmation.
 - **Paging:** each poll fetches *all* messages newer than the read position
   via cursor paging (up to 20 pages of 200), so sleep/downtime doesn't
   silently drop reports beyond a fixed window. If the cap is ever hit, the
