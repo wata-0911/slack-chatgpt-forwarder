@@ -1,0 +1,66 @@
+{
+    "allow_bot_users": [],
+    "channel": "#work-reports",
+    "chat_url": "",
+    "exact_only_lanes": [
+        "D",
+        "E",
+        "F"
+    ],
+    "exclude_bots": true,
+    "forward_format": "link",
+    "from_user": "",
+    "headless": false,
+    "int_match_lanes": [
+        "B",
+        "C"
+    ],
+    "key_prefixes": [
+        "ACME-YI-",
+        "ACME-"
+    ],
+    "keyword": "",
+    "lane_patterns": [],
+    "min_core_length": 12,
+    "no_alias_lanes": [
+        "D",
+        "E",
+        "F"
+    ],
+    "offscreen": true,
+    "poll_seconds": 60,
+    "require_launch_record": true,
+    "routes": [
+        {
+            "aliases": [
+                "dev-chat-a-old"
+            ],
+            "lane": "A",
+            "name": "dev-chat-a",
+            "note": "Lane A development chat",
+            "url": "https://chatgpt.com/c/00000000-0000-4000-8000-0000000000a1"
+        },
+        {
+            "aliases": [],
+            "lane": "B",
+            "name": "dev-chat-b",
+            "note": "Lane B development chat (INT-number matching allowed)",
+            "url": "https://chatgpt.com/c/00000000-0000-4000-8000-0000000000b1"
+        },
+        {
+            "aliases": [],
+            "lane": "C",
+            "name": "dev-chat-c",
+            "note": "Lane C development chat (INT-number matching allowed)",
+            "url": "https://chatgpt.com/c/00000000-0000-4000-8000-0000000000c1"
+        },
+        {
+            "aliases": [],
+            "lane": "D",
+            "name": "strict-chat-d",
+            "note": "Lane D: exact launch-key match only; no alias kept on switch",
+            "url": "https://chatgpt.com/c/00000000-0000-4000-8000-0000000000d1"
+        }
+    ],
+    "zip_prefix": "WORK-"
+}

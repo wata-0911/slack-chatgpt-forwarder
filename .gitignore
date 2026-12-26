@@ -1,0 +1,24 @@
+# Dedicated Playwright profile — contains a live ChatGPT login session.
+# Never commit or share it (same for any backup of it).
+chrome-profile/
+
+# Local message file (may contain report text)
+message.txt
+
+# Real config (destination chat URLs) and watcher state (read position,
+# launch records, send history). Backups of either stay out too.
+watch_config.json
+watch_config.json.bak-*
+.watch_state.json
+.watch_state.json.bak-*
+
+# Debug screenshot (may show conversation content)
+debug.png
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS
+.DS_Store
