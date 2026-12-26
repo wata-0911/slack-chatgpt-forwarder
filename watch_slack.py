@@ -338,19 +338,26 @@ def detect_lane(text: str, opts: dict) -> str:
 
 
 def parse_launch_record(text: str, opts: dict | None = None) -> dict | None:
-    """Parse a launch-record post. None if this is not one."""
+    """Parse a launch-record post. None if this is not one.
+
+    Labels must be line-anchored (leading whitespace and a Slack quote
+    "> " prefix are allowed): a completion report whose PR name merely
+    contains the word for "destination" is not a launch record. A text
+    with a line-anchored result label is a report, never a launch record.
+    """
     opts = opts or matching_options(None)
     labels = opts["launch_labels"]
-    has_key = any(lbl in text for lbl in labels["key"])
-    has_dest = any(lbl in text for lbl in labels["dest"])
-    if "【起動記録】" not in text and not (has_key and has_dest):
+    anchor = r"(?m)^[ \t　]*(?:>[ \t　]*)?"
+    if re.search(rf"{anchor}{_label_alt(opts['report_labels']['result'])}[：:｜　 \t]", text):
         return None
-    key_m = re.search(rf"{_label_alt(labels['key'])}[：:｜　\s]*([A-Za-z0-9\-_]+)", text)
-    dest_m = re.search(rf"{_label_alt(labels['dest'])}[：:｜　\s]*([^\n]+)", text)
+    key_m = re.search(rf"{anchor}{_label_alt(labels['key'])}[：:｜　\s]*([A-Za-z0-9\-_]+)", text)
+    dest_m = re.search(rf"{anchor}{_label_alt(labels['dest'])}[：:｜　\s]*([^\n]+)", text)
+    if "【起動記録】" not in text and not (key_m and dest_m):
+        return None
     if not dest_m:
         return None
-    lane_m = re.search(rf"{_label_alt(labels['lane'])}[：:｜　\s]*([A-Za-z0-9_\-]+)", text)
-    turn_m = re.search(rf"{_label_alt(labels['turn_id'])}[：:｜　\s]*([0-9a-fA-F\-]{{8,}})", text)
+    lane_m = re.search(rf"{anchor}{_label_alt(labels['lane'])}[：:｜　\s]*([A-Za-z0-9_\-]+)", text)
+    turn_m = re.search(rf"{anchor}{_label_alt(labels['turn_id'])}[：:｜　\s]*([0-9a-fA-F\-]{{8,}})", text)
     return {
         "key": key_m.group(1) if key_m else "",
         "dest_raw": dest_m.group(1).strip(),
@@ -359,7 +366,6 @@ def parse_launch_record(text: str, opts: dict | None = None) -> dict | None:
         "raw": text,
         "consumed": False,
     }
-
 
 def _chat_id_of(url: str) -> str:
     """The full conversation ID after /c/ in a registered URL."""
@@ -651,6 +657,46 @@ def is_send_unknown_hold(state: dict, ts: str, key: str = "") -> bool:
     return bool(key) and key in send_unknown_keys(state)
 
 
+MAX_HISTORY_PAGES = 20
+
+
+def fetch_new_messages(client, channel_id: str, oldest: str) -> tuple[list, bool]:
+    """All messages newer than `oldest`, oldest first, via cursor paging.
+
+    Returns (messages, truncated). truncated is True when the page cap
+    was hit with more pages remaining; the caller must then not advance
+    the read position past the gap.
+    """
+    messages: list = []
+    cursor = ""
+    for _ in range(MAX_HISTORY_PAGES):
+        kwargs = dict(channel=channel_id, oldest=oldest, limit=200,
+                      inclusive=False)
+        if cursor:
+            kwargs["cursor"] = cursor
+        resp = client.conversations_history(**kwargs)
+        messages.extend(resp.get("messages", []))
+        cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
+        if not resp.get("has_more") or not cursor:
+            messages.sort(key=lambda m: float(m.get("ts", "0")))
+            return messages, False
+    messages.sort(key=lambda m: float(m.get("ts", "0")))
+    return messages, True
+
+
+def retryable_held_ts(state: dict) -> list:
+    """Held ts that --retry-held may reprocess, oldest first.
+
+    Send-result-unknown holds are NEVER auto-retried (they need explicit
+    human confirmation), and already-sent reports are never resent.
+    """
+    unknown = set(state.get("send_unknown_ts", []))
+    sent = set(state.get("sent_ts", []))
+    held = {ts for ts in state.get("held_ts", [])
+            if ts not in unknown and ts not in sent}
+    return sorted(held, key=float)
+
+
 def process_send(state: dict, state_file: Path, ts: str, key: str, dest: str, send_fn,
                  launch: dict | None = None) -> bool:
     """One send's state transition.
@@ -717,6 +763,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--from-user", default=None,
                    help="only forward this user's posts (user ID / display name)")
     p.add_argument("--once", action="store_true", help="check once and exit")
+    p.add_argument("--retry-held", action="store_true",
+                   help="reprocess held reports (never send-result-unknown holds); "
+                        "stop the daemon first")
     p.add_argument("--daemon", action="store_true", help="keep polling")
     p.add_argument("--poll-seconds", type=int, default=None, help="daemon poll interval")
     p.add_argument("--dry-run", action="store_true",
@@ -794,17 +843,18 @@ def main() -> int:
     def check_once() -> None:
         last_ts = state.get("last_ts", "0")
         try:
-            resp = client.conversations_history(
-                channel=channel_id, oldest=last_ts, limit=50, inclusive=False,
-            )
+            messages, truncated = fetch_new_messages(client, channel_id, last_ts)
         except SlackApiError as e:
             log(f"Slack read failed: {e.response.get('error', e)}")
             return
-        messages = sorted(resp.get("messages", []), key=lambda m: float(m.get("ts", "0")))
+        if truncated:
+            log(f"more than {MAX_HISTORY_PAGES} pages of new messages; "
+                "processing what was fetched without advancing the read "
+                "position (older messages may still be missing)")
         if not messages:
             log("no new messages")
             return
-        if not state.get("initialized") and not args.dry_run:
+        if not state.get("initialized") and not args.dry_run and not truncated:
             # First run: do not resend the existing backlog; just advance
             # the read position to the latest message. Dry-run skips this
             # guard so routing can be inspected against past reports.
@@ -814,9 +864,13 @@ def main() -> int:
             log(f"first run: skipped {len(messages)} existing messages, "
                 "advanced read position to latest")
             return
+        process_messages(messages, advance_last_ts=not truncated)
+
+    def process_messages(messages: list, advance_last_ts: bool = True) -> None:
         for msg in messages:
             ts = msg.get("ts", "0")
-            state["last_ts"] = max(state.get("last_ts", "0"), ts, key=float)
+            if advance_last_ts:
+                state["last_ts"] = max(state.get("last_ts", "0"), ts, key=float)
             if not message_matches(msg, keyword, from_user, exclude_bots, allow_bot_users):
                 continue
             if ts in state.get("sent_ts", []):
@@ -922,7 +976,42 @@ def main() -> int:
             # Dry-run must not advance the read position.
             _save_state(state_file, state)
 
-    if args.daemon:
+    def retry_held() -> None:
+        """Reprocess ordinary holds (e.g. a launch record arrived late).
+
+        Send-result-unknown holds are never touched. Each hold is cleared
+        before reprocessing; if it still does not match (or its launch
+        record is already consumed) it is held again, never resent.
+        """
+        targets = retryable_held_ts(state)
+        skipped = len(state.get("held_ts", [])) - len(targets)
+        log(f"retry-held: {len(targets)} held report(s) to reprocess"
+            + (f" ({skipped} skipped: send-result-unknown or already sent)"
+               if skipped else ""))
+        for ts in targets:
+            try:
+                resp = client.conversations_history(
+                    channel=channel_id, oldest=ts, limit=1, inclusive=True)
+            except SlackApiError as e:
+                log(f"ts={ts}: Slack read failed: {e.response.get('error', e)}")
+                continue
+            msgs = resp.get("messages", [])
+            if not msgs or msgs[0].get("ts") != ts:
+                log(f"ts={ts}: held message not found in Slack; keeping the hold")
+                continue
+            held = state.setdefault("held_ts", [])
+            if ts in held:
+                held.remove(ts)
+            process_messages([msgs[0]], advance_last_ts=False)
+
+    if args.retry_held:
+        try:
+            check_once()  # register any late launch records first
+            retry_held()
+        except StateSaveError as e:
+            print(f"{e}. Stopping for safety.")
+            return 1
+    elif args.daemon:
         log(f"daemon mode ({poll_seconds}s interval)")
         while True:
             try:

@@ -245,6 +245,64 @@ def test_crash_mid_send_recovers_as_unknown():
     assert w.is_send_unknown_hold(state, "100.1", "KEY-3")
 
 
+def test_report_with_destination_word_in_pr_name_is_not_launch_record():
+    report = (
+        "起動キー: ACME-YI-BINT121-ABC-20261226\n"
+        "最終結果: PASS\n"
+        "PR名: fix 宛先 bug\n"
+        "ZIP名: WORK-ACME-YI-BINT121-ABC-20261226.zip\n"
+        "個別URL: https://drive.google.com/file/d/x/view\n"
+        f"SHA256: {SHA}"
+    )
+    assert w.parse_launch_record(report, OPTS) is None
+
+
+def test_launch_record_labels_must_be_line_anchored():
+    # "宛先" only mid-line: not a launch record.
+    assert w.parse_launch_record(
+        "起動キー: KEY-1 メモ 宛先: dev-chat-b", OPTS) is None
+    rec = w.parse_launch_record(
+        "起動キー: KEY-1\n宛先: dev-chat-b\nレーン: B", OPTS)
+    assert rec["key"] == "KEY-1" and rec["dest_raw"] == "dev-chat-b"
+    assert rec["lane"] == "B"
+
+
+def test_quoted_and_marked_launch_records_parse():
+    rec = w.parse_launch_record(
+        "> 起動キー: KEY-1\n> 宛先: dev-chat-b\n> レーン: B", OPTS)
+    assert rec["key"] == "KEY-1" and rec["dest_raw"] == "dev-chat-b"
+    rec = w.parse_launch_record(
+        "【起動記録】\n起動キー: KEY-1\n宛先: dev-chat-b", OPTS)
+    assert rec["dest_raw"] == "dev-chat-b"
+
+
+def test_retryable_held_excludes_send_unknown_and_sent():
+    state = {"held_ts": ["3.0", "1.0", "2.0", "1.0"],
+             "send_unknown_ts": ["2.0"], "sent_ts": ["3.0"]}
+    assert w.retryable_held_ts(state) == ["1.0"]
+
+
+def test_fetch_new_messages_pages_with_cursor():
+    class FakeClient:
+        def __init__(self):
+            self.cursors = []
+
+        def conversations_history(self, **kwargs):
+            self.cursors.append(kwargs.get("cursor", ""))
+            if not kwargs.get("cursor"):
+                return {"messages": [{"ts": "3.0"}, {"ts": "2.0"}],
+                        "has_more": True,
+                        "response_metadata": {"next_cursor": "c1"}}
+            return {"messages": [{"ts": "1.0"}], "has_more": False,
+                    "response_metadata": {"next_cursor": ""}}
+
+    client = FakeClient()
+    messages, truncated = w.fetch_new_messages(client, "C1", "0")
+    assert [m["ts"] for m in messages] == ["1.0", "2.0", "3.0"]
+    assert truncated is False
+    assert client.cursors == ["", "c1"]
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]

@@ -285,8 +285,16 @@ def main() -> int:
                 context.close()
                 return 1
             if not settled:
-                print("Note: conversation history not confirmed, but the URL is "
-                      "still the destination chat; continuing.")
+                # Destinations are existing chats with history. If no
+                # conversation turn ever appears, the chat did not really
+                # open (or is brand-new/empty); sending risks a mis-send,
+                # so abort instead of continuing.
+                print("Conversation history could not be confirmed; "
+                      "not sending, to avoid a mis-send.")
+                print(f"  current URL: {page.url}")
+                page.screenshot(path=args.debug_screenshot)
+                context.close()
+                return 1
 
         prompt = find_prompt(page)
         if prompt is None:
