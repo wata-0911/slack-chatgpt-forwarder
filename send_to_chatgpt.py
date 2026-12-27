@@ -170,6 +170,16 @@ def find_send_button(page):
     return None
 
 
+def save_debug_screenshot(page, path) -> None:
+    """Best-effort debug screenshot. Never let it change the exit code:
+    a screenshot timeout in a not-sent path must not turn the result
+    into send-unknown (2026-12-27 incident)."""
+    try:
+        page.screenshot(path=path, timeout=10000)
+    except Exception as e:
+        print(f"debug screenshot failed (ignored): {e}")
+
+
 def main() -> int:
     args = parse_args()
 
@@ -264,7 +274,7 @@ def main() -> int:
                 if attempt == 1:
                     print(f"Page load failed; nothing sent: {e}")
                     try:
-                        page.screenshot(path=args.debug_screenshot)
+                        save_debug_screenshot(page, args.debug_screenshot)
                     except Exception:
                         pass
                     context.close()
@@ -280,7 +290,7 @@ def main() -> int:
         if "auth.openai.com" in page.url or "/auth/login" in page.url:
             print("Redirected to the login page; the session has expired.")
             print("  python send_to_chatgpt.py --login-only")
-            page.screenshot(path=args.debug_screenshot)
+            save_debug_screenshot(page, args.debug_screenshot)
             context.close()
             return EXIT_NOT_SENT
 
@@ -321,7 +331,7 @@ def main() -> int:
                 print(f"  expected chat ID: {chat_id}")
                 print(f"  current URL: {page.url}")
                 print("Not sending, to avoid a mis-send.")
-                page.screenshot(path=args.debug_screenshot)
+                save_debug_screenshot(page, args.debug_screenshot)
                 context.close()
                 return EXIT_NOT_SENT
             if not settled:
@@ -332,7 +342,7 @@ def main() -> int:
                 print("Conversation history could not be confirmed; "
                       "not sending, to avoid a mis-send.")
                 print(f"  current URL: {page.url}")
-                page.screenshot(path=args.debug_screenshot)
+                save_debug_screenshot(page, args.debug_screenshot)
                 context.close()
                 return EXIT_NOT_SENT
 
@@ -345,7 +355,7 @@ def main() -> int:
             except Exception:
                 pass
             print(f"Screenshot saved to {args.debug_screenshot}.")
-            page.screenshot(path=args.debug_screenshot)
+            save_debug_screenshot(page, args.debug_screenshot)
             context.close()
             return EXIT_NOT_SENT
 
@@ -393,7 +403,7 @@ def main() -> int:
         if chat_id and chat_id not in page.url:
             print("Page navigated away from the destination chat; not sending.")
             print(f"  current URL: {page.url}")
-            page.screenshot(path=args.debug_screenshot)
+            save_debug_screenshot(page, args.debug_screenshot)
             context.close()
             return 1
 
