@@ -393,7 +393,13 @@ def main() -> int:
             return 0
 
         print(f"Typing message ({len(message)} chars)")
-        prompt.click()
+        try:
+            prompt.click(timeout=8000)
+        except Exception:
+            # Click can hang on a heavy/minimized page even though the
+            # composer is present (2026-12-29). Focus via JS instead;
+            # typing has not started, so this stays pre-input.
+            prompt.evaluate("el => el.focus()")
         try:
             tag = prompt.evaluate("el => el.tagName.toLowerCase()")
             is_ce = prompt.evaluate("el => !!el.isContentEditable")
@@ -437,7 +443,20 @@ def main() -> int:
 
         send = find_send_button(page)
         if send is not None:
-            send.click()
+            try:
+                send.click(timeout=15000)
+            except Exception:
+                # Click may have landed despite the timeout; caller treats
+                # the outcome as unknown, so just re-raise after a JS try
+                # only if the composer still holds the message.
+                try:
+                    remaining = prompt.inner_text().strip()
+                except Exception:
+                    remaining = ""
+                if remaining:
+                    send.evaluate("el => el.click()")
+                else:
+                    raise
         else:
             print("Send button not found; sending with Enter.")
             page.keyboard.press("Enter")
