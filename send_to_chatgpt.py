@@ -87,6 +87,7 @@ PROMPT_SELECTORS = [
     "textarea[placeholder*='ChatGPT']",
     "textarea[placeholder*='メッセージ']",
     "div[contenteditable='true'][data-placeholder]",
+    "div[contenteditable='true']",
 ]
 
 SEND_SELECTORS = [
@@ -137,7 +138,7 @@ def load_message(args: argparse.Namespace) -> str:
     return args.message.strip()
 
 
-def find_prompt(page, timeout_ms=30000):
+def find_prompt(page, timeout_ms=60000):
     """Poll composer selector candidates until one is visible.
 
     Project chats can load slowly, so keep trying until the deadline.
