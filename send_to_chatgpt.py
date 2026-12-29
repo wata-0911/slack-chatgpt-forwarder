@@ -154,6 +154,33 @@ def find_prompt(page, timeout_ms=60000):
                 return loc
             except Exception:
                 continue
+        # JS fallback: ChatGPT/Codex UI changes have made selector+visibility
+        # checks miss a composer that is visibly on screen (2026-12-29).
+        # Scan contenteditable elements, keep ones with a real on-screen box
+        # in the lower half of the viewport, tag the best candidate.
+        try:
+            found = page.evaluate(
+                """() => {
+                  const els = [...document.querySelectorAll(
+                    "div[contenteditable='true'], textarea")];
+                  const vh = window.innerHeight || 900;
+                  let best = null;
+                  for (const el of els) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 100 || r.height < 10) continue;
+                    if (r.bottom < vh * 0.4) continue;
+                    const style = getComputedStyle(el);
+                    if (style.visibility === 'hidden' || style.display === 'none') continue;
+                    if (!best || r.bottom > best.r.bottom) best = {el, r};
+                  }
+                  if (!best) return false;
+                  best.el.setAttribute('data-wuse-composer', '1');
+                  return true;
+                }""")
+            if found:
+                return page.locator("[data-wuse-composer='1']").first
+        except Exception:
+            pass
         if time.monotonic() >= deadline:
             return None
         page.wait_for_timeout(700)
